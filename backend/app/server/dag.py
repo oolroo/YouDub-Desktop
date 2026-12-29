@@ -134,12 +134,20 @@ class TaskRunner:
         events: EventHub,
         *,
         llm_transport: Any = None,
+        provider_resolver: Any = None,
+        process_hooks: Any = None,
+        translation_retry_delays: Any = None,
+        respect_retry_after: bool = False,
     ) -> None:
         self.db = db
         self.settings = settings
         self.resources = resources
         self.events = events
         self.llm_transport = llm_transport
+        self._provider_resolver = provider_resolver
+        self._process_hooks = process_hooks
+        self._translation_retry_delays = translation_retry_delays
+        self._respect_retry_after = respect_retry_after
         self._active_runs: dict[str, asyncio.Task[None]] = {}
         self._pending_starts: dict[str, dict[str, bool]] = {}
         self._covers: dict[asyncio.Task[Any], tuple[str, threading.Event]] = {}
@@ -974,6 +982,16 @@ class TaskRunner:
         if self._covers:
             await asyncio.gather(*self._covers, return_exceptions=True)
 
+    async def wait_for_task_exit(self, task_id: str) -> None:
+        """Wait until an internal task's runner and in-flight children have fully unwound."""
+        while True:
+            runner = self._active_runs.get(task_id)
+            if runner is not None and not runner.done():
+                await asyncio.shield(runner)
+            if task_id not in self._active_runs and task_id not in self._pending_starts:
+                return
+            await asyncio.sleep(0)
+
     async def _run_stage_subprocess(self, task_id: str, node_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         py = self.resources.compute_python()
         if not py:
@@ -1013,20 +1031,40 @@ class TaskRunner:
             return tail.decode("utf-8", errors="replace").strip()
 
         readers = []
+        registered_pid: int | None = None
         try:
-            proc = await asyncio.shield(launch)
-            assert proc.stdout is not None and proc.stderr is not None
-            readers = [asyncio.create_task(read_stdout(proc.stdout)), asyncio.create_task(read_stderr(proc.stderr))]
-            _, stderr, code = await asyncio.gather(*readers, proc.wait())
-        except BaseException:
-            # Cancellation can race exec itself. Always claim the child before unwinding.
-            proc = await launch
-            for reader in readers:
-                reader.cancel()
-            await asyncio.gather(*readers, return_exceptions=True)
-            await asyncio.to_thread(terminate_tree, proc.pid, lambda: proc.returncode is not None)
-            await proc.communicate()
-            raise
+            try:
+                proc = await asyncio.shield(launch)
+                if self._process_hooks is not None:
+                    try:
+                        self._process_hooks.register(proc.pid)
+                        registered_pid = proc.pid
+                    except Exception:
+                        registered_pid = None
+                assert proc.stdout is not None and proc.stderr is not None
+                readers = [asyncio.create_task(read_stdout(proc.stdout)), asyncio.create_task(read_stderr(proc.stderr))]
+                _, stderr, code = await asyncio.gather(*readers, proc.wait())
+            except BaseException:
+                # Cancellation can race exec itself. Always claim the child before unwinding.
+                proc = await launch
+                if self._process_hooks is not None and registered_pid is None:
+                    try:
+                        self._process_hooks.register(proc.pid)
+                        registered_pid = proc.pid
+                    except Exception:
+                        registered_pid = None
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+                await asyncio.to_thread(terminate_tree, proc.pid, lambda: proc.returncode is not None)
+                await proc.communicate()
+                raise
+        finally:
+            if self._process_hooks is not None and registered_pid is not None:
+                try:
+                    self._process_hooks.unregister(registered_pid)
+                except Exception:
+                    pass
 
         self._check_not_cancelled(task_id)
         try:
@@ -1385,7 +1423,11 @@ class TaskRunner:
 
         if ntype == "youdub.translate":
             pid = str(provider.get("id") or "openai")
-            llm_cfg = self.settings.get_provider(pid)
+            llm_cfg = (
+                self._provider_resolver(pid)
+                if self._provider_resolver is not None
+                else self.settings.get_provider(pid)
+            )
             if llm_cfg is None or not llm_cfg.enabled:
                 raise AppError(422, "PROVIDER_NOT_CONFIGURED", f"Translation provider {pid!r} is not configured.")
             api_key = self.settings.secrets.get(llm_cfg.id)
@@ -1405,6 +1447,8 @@ class TaskRunner:
                 on_progress=lambda ratio, msg: self._update_step_progress(task_id, node_id, ratio, msg),
                 on_log=lambda msg: self.append_log(task_id, msg),
                 check_cancel=lambda: self._check_not_cancelled(task_id),
+                retry_delays=self._translation_retry_delays,
+                respect_retry_after=self._respect_retry_after,
             )
             return {"translation": translation}
 

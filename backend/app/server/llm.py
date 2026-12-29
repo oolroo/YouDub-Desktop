@@ -11,6 +11,8 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from contextlib import nullcontext
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,50 @@ _TRANSLATION_ATTEMPTS = 3
 _RETRYABLE_ERRORS = {
     "LLM_TIMEOUT", "LLM_NETWORK_ERROR", "LLM_QUOTA_EXCEEDED", "LLM_REQUEST_FAILED", "INVALID_PROVIDER_RESULT",
 }
+
+
+def _parse_retry_after(value: Any) -> float | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = -1.0
+    if seconds == seconds and seconds >= 0.0:
+        return seconds
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return max(0.0, parsed.timestamp() - time.time())
+
+
+def _translation_retry_delay(
+    attempt: int,
+    retry_delays: Any = None,
+    retry_after: Any = None,
+    respect_retry_after: bool = False,
+) -> float:
+    """Delay before retry number ``attempt + 1``.
+
+    Desktop callers keep the historical exponential 1s/2s backoff. Headless
+    jobs pass explicit 5s/20s delays and opt into honoring Retry-After.
+    """
+    if isinstance(retry_delays, (list, tuple)) and 1 <= attempt <= len(retry_delays):
+        delay = float(retry_delays[attempt - 1])
+    else:
+        delay = float(_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+    if respect_retry_after and isinstance(retry_after, (int, float)) and retry_after > delay:
+        delay = float(retry_after)
+    return max(0.0, delay)
 
 PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -274,7 +320,11 @@ def _completion_data(response: httpx.Response) -> dict[str, Any]:
             code = "TRANSLATION_FAILED"
         else:
             code = "LLM_REQUEST_FAILED"
-        raise AppError(502, code, f"HTTP {status}: {message}" if response.content else message)
+        error = AppError(502, code, f"HTTP {status}: {message}" if response.content else message)
+        retry_after = _parse_retry_after(response.headers.get("retry-after"))
+        if retry_after is not None:
+            error.retry_after = retry_after
+        raise error
 
     try:
         data = response.json()
@@ -585,6 +635,8 @@ async def translate_transcript(
     on_log: Callable[[str], None] | None = None,
     check_cancel: Callable[[], None] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    retry_delays: Any = None,
+    respect_retry_after: bool = False,
 ) -> dict[str, Any]:
     """Translate a transcript one sentence at a time with rolling context & checkpoints (#196)."""
     segments = transcript.get("segments")
@@ -660,7 +712,14 @@ async def translate_transcript(
                     except (AppError, ValueError) as exc:
                         code = exc.code if isinstance(exc, AppError) else "INVALID_PROVIDER_RESULT"
                         if code in _RETRYABLE_ERRORS and attempt < _TRANSLATION_ATTEMPTS:
-                            await asyncio.sleep(_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
+                            await asyncio.sleep(
+                                _translation_retry_delay(
+                                    attempt,
+                                    retry_delays,
+                                    getattr(exc, "retry_after", None),
+                                    respect_retry_after,
+                                )
+                            )
                             continue
                         if code in {"LLM_REQUEST_FAILED", "INVALID_PROVIDER_RESULT"}:
                             code = "TRANSLATION_FAILED"
