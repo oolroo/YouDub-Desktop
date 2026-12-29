@@ -198,3 +198,4 @@ apps/web/public/examples/
 
 # Local review captures and historical design build output
 output/
+.worktrees/
